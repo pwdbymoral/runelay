@@ -71,6 +71,42 @@ describe("connectMcpRemote", () => {
     expect(thrown.error?.message).toContain("no handler for throws");
   });
 
+  test("opens a new session and retries once when the server forgets the old one", async () => {
+    let session = "first";
+    let initializations = 0;
+    const stateful = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (request) => {
+        const sent = request.headers.get("mcp-session-id");
+        if (sent && sent !== session) return new Response("Session not found or expired", { status: 404 });
+        const isInitialize = (await request.clone().text()).includes('"method":"initialize"');
+        const response = await fetch(upstream.url("/mcp"), request);
+        if (!isInitialize) return response;
+        initializations += 1;
+        const headers = new Headers(response.headers);
+        headers.set("mcp-session-id", session);
+        return new Response(response.body, { status: response.status, headers });
+      },
+    });
+    const connected = await connectMcpRemote(key, {
+      kind: "mcp",
+      url: `http://127.0.0.1:${stateful.port}/mcp`,
+      headers: {},
+    });
+    if (connected.error) throw new Error(connected.error.message);
+    const echo = callOf(connected.data, "echo");
+    session = "second";
+    const results = await Promise.all([echo({ n: 1 }), echo({ n: 2 })]);
+    expect(results).toEqual([
+      { data: { n: 1 }, error: null },
+      { data: { n: 2 }, error: null },
+    ]);
+    expect(initializations).toBe(2);
+    await connected.data.close();
+    stateful.stop(true);
+  });
+
   test("returns NEEDS_AUTH when the streamable endpoint asks for OAuth", async () => {
     const result = await remote("/locked");
     expect(result.error?.code).toBe("NEEDS_AUTH");
